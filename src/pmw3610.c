@@ -11,6 +11,7 @@
 #define TOINT16(val, bits) (((struct { int16_t value : bits; }){val}).value)
 
 #include <zephyr/kernel.h>
+#include <zephyr/sys/atomic.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/input/input.h>
 #include <zephyr/device.h>
@@ -558,6 +559,8 @@ struct k_timer automouse_layer_timer;
 static bool automouse_triggered = false;
 
 static void activate_automouse_layer() {
+    // Keep the game layer intact, including while another layer is held.
+    if (zmk_keymap_layer_active(3)) { return; }
     automouse_triggered = true;
     zmk_keymap_layer_activate(AUTOMOUSE_LAYER);
     k_timer_start(&automouse_layer_timer, K_MSEC(CONFIG_PMW3610_AUTOMOUSE_TIMEOUT_MS), K_NO_WAIT);
@@ -596,6 +599,12 @@ static enum pixart_input_mode get_input_mode_for_current_layer(const struct devi
     }
     return MOVE;
 }
+
+// Software scaling permits exact 50-CPI-equivalent steps on a 200-CPI-step sensor.
+// Session only: restart restores CONFIG_PMW3610_CPI. Scroll/snipe remain unchanged.
+static atomic_t pointer_cpi = ATOMIC_INIT(CONFIG_PMW3610_CPI);
+static int32_t pointer_remainder_x, pointer_remainder_y;
+static int32_t previous_pointer_cpi = CONFIG_PMW3610_CPI;
 
 static int pmw3610_report_data(const struct device *dev) {
     struct pixart_data *data = dev->data;
@@ -715,6 +724,21 @@ static int pmw3610_report_data(const struct device *dev) {
         data->last_y = 0;
     }
 #endif
+
+    if (input_mode == MOVE) {
+        int32_t cpi = atomic_get(&pointer_cpi);
+        if (cpi != previous_pointer_cpi || input_mode_changed) {
+            pointer_remainder_x = 0;
+            pointer_remainder_y = 0;
+            previous_pointer_cpi = cpi;
+        }
+        int32_t scaled_x = (int32_t)x * cpi + pointer_remainder_x;
+        int32_t scaled_y = (int32_t)y * cpi + pointer_remainder_y;
+        x = scaled_x / CONFIG_PMW3610_CPI;
+        y = scaled_y / CONFIG_PMW3610_CPI;
+        pointer_remainder_x = scaled_x % CONFIG_PMW3610_CPI;
+        pointer_remainder_y = scaled_y % CONFIG_PMW3610_CPI;
+    }
 
     if (x != 0 || y != 0) {
         if (input_mode == MOVE || input_mode == SNIPE) {
@@ -942,3 +966,32 @@ DT_INST_FOREACH_CHILD(0, BALL_ACTIONS_INST)
                           CONFIG_SENSOR_INIT_PRIORITY, NULL);
 
 DT_INST_FOREACH_STATUS_OKAY(PMW3610_DEFINE)
+// 0: -50, 1: +50, 2: reset. Runs on the right (central) half.
+#undef DT_DRV_COMPAT
+#define DT_DRV_COMPAT roba_behavior_pointer_cpi
+#if DT_HAS_COMPAT_STATUS_OKAY(DT_DRV_COMPAT)
+static int pointer_cpi_pressed(struct zmk_behavior_binding *binding,
+                               struct zmk_behavior_binding_event event) {
+    int32_t current = atomic_get(&pointer_cpi);
+    int32_t next;
+    switch (binding->param1) {
+    case 0: next = MAX(50, current - 50); break;
+    case 1: next = MIN(3200, current + 50); break;
+    case 2: next = CONFIG_PMW3610_CPI; break;
+    default: return -EINVAL;
+    }
+    atomic_set(&pointer_cpi, next);
+    LOG_INF("Pointer effective CPI: %d", next);
+    return ZMK_BEHAVIOR_OPAQUE;
+}
+static int pointer_cpi_released(struct zmk_behavior_binding *binding,
+                                struct zmk_behavior_binding_event event) {
+    return ZMK_BEHAVIOR_OPAQUE;
+}
+static const struct behavior_driver_api pointer_cpi_api = {
+    .binding_pressed = pointer_cpi_pressed,
+    .binding_released = pointer_cpi_released,
+};
+BEHAVIOR_DT_INST_DEFINE(0, NULL, NULL, NULL, NULL, POST_KERNEL,
+                        CONFIG_KERNEL_INIT_PRIORITY_DEFAULT, &pointer_cpi_api);
+#endif
