@@ -606,6 +606,159 @@ static atomic_t pointer_cpi = ATOMIC_INIT(CONFIG_PMW3610_CPI);
 static int32_t pointer_remainder_x, pointer_remainder_y;
 static int32_t previous_pointer_cpi = CONFIG_PMW3610_CPI;
 
+// Scroll inertia is processed on the same system work queue as sensor reports.
+// The layer listener only changes atomics, so it is also safe from timer context.
+#define ROBA_INERTIA_PERIOD_MS 16
+#define ROBA_INERTIA_IDLE_MS 60
+#define ROBA_INERTIA_MAX_MS 1200
+#define ROBA_INERTIA_Q 256
+#define ROBA_INERTIA_MIN_SPEED (8 * ROBA_INERTIA_Q)
+#define ROBA_INERTIA_MAX_SPEED (96 * ROBA_INERTIA_Q)
+
+static const struct device *roba_scroll_dev;
+static atomic_t roba_scroll_enabled;
+static atomic_t roba_motion_epoch;
+static atomic_val_t roba_seen_epoch;
+static struct {
+    int32_t velocity_q, remainder_q, travel;
+    int64_t last_motion_ms, coast_start_ms;
+    uint16_t samples;
+    bool horizontal, armed;
+} roba_inertia;
+
+static void roba_inertia_work_handler(struct k_work *work);
+K_WORK_DELAYABLE_DEFINE(roba_inertia_work, roba_inertia_work_handler);
+
+static bool roba_is_scroll_layer(const struct device *dev) {
+    const struct pixart_config *config = dev->config;
+    uint8_t layer = zmk_keymap_highest_layer_active();
+    for (size_t i = 0; i < config->scroll_layers_len; i++) {
+        if (layer == config->scroll_layers[i]) { return true; }
+    }
+    return false;
+}
+
+static void roba_clear_inertia(void) {
+    roba_inertia.velocity_q = 0;
+    roba_inertia.remainder_q = 0;
+    roba_inertia.travel = 0;
+    roba_inertia.last_motion_ms = 0;
+    roba_inertia.coast_start_ms = 0;
+    roba_inertia.samples = 0;
+    roba_inertia.horizontal = false;
+    roba_inertia.armed = false;
+}
+
+static void roba_reset_motion(const struct device *dev) {
+    struct pixart_data *data = dev->data;
+    data->scroll_delta_x = 0;
+    data->scroll_delta_y = 0;
+    data->ball_action_delta_x = 0;
+    data->ball_action_delta_y = 0;
+#ifdef CONFIG_PMW3610_POLLING_RATE_125_SW
+    data->last_poll_time = 0;
+    data->last_x = 0;
+    data->last_y = 0;
+#endif
+    pointer_remainder_x = 0;
+    pointer_remainder_y = 0;
+    roba_clear_inertia();
+    k_work_cancel_delayable(&roba_inertia_work);
+    roba_seen_epoch = atomic_get(&roba_motion_epoch);
+}
+
+static int roba_scroll_layer_listener(const zmk_event_t *eh) {
+    if (roba_scroll_dev != NULL) {
+        bool enabled = roba_is_scroll_layer(roba_scroll_dev);
+        if (enabled != (bool)atomic_get(&roba_scroll_enabled)) {
+            atomic_set(&roba_scroll_enabled, enabled);
+            atomic_inc(&roba_motion_epoch);
+            // A release stops the scheduled tail even if the ball produces no more IRQs.
+            k_work_cancel_delayable(&roba_inertia_work);
+        }
+    }
+    return ZMK_EV_EVENT_BUBBLE;
+}
+ZMK_LISTENER(roba_scroll_layer, roba_scroll_layer_listener);
+ZMK_SUBSCRIPTION(roba_scroll_layer, zmk_layer_state_changed);
+
+static bool roba_observe_scroll(int16_t x, int16_t y, int64_t now) {
+    bool horizontal = abs(x) > abs(y);
+    int32_t delta = horizontal ? x : y;
+    if (delta == 0) { return false; }
+    int64_t elapsed = now - roba_inertia.last_motion_ms;
+    bool reverse = roba_inertia.samples > 0 &&
+        (horizontal != roba_inertia.horizontal ||
+         ((delta < 0) != (roba_inertia.velocity_q < 0)));
+    if (reverse || elapsed > ROBA_INERTIA_IDLE_MS || roba_inertia.coast_start_ms != 0) {
+        roba_clear_inertia();
+        elapsed = ROBA_INERTIA_PERIOD_MS;
+    }
+    if (roba_inertia.samples == 0) { elapsed = ROBA_INERTIA_PERIOD_MS; }
+    elapsed = CLAMP(elapsed, 4, 64);
+    int32_t sample_q = CLAMP(delta * ROBA_INERTIA_Q * ROBA_INERTIA_PERIOD_MS / elapsed,
+                            -ROBA_INERTIA_MAX_SPEED, ROBA_INERTIA_MAX_SPEED);
+    roba_inertia.velocity_q = roba_inertia.samples == 0 ? sample_q :
+        (roba_inertia.velocity_q * 3 + sample_q) / 4;
+    roba_inertia.horizontal = horizontal;
+    roba_inertia.last_motion_ms = now;
+    roba_inertia.coast_start_ms = 0;
+    roba_inertia.remainder_q = 0;
+    roba_inertia.travel = MIN(100000, roba_inertia.travel + abs(delta));
+    roba_inertia.samples = MIN(1000, roba_inertia.samples + 1);
+    roba_inertia.armed = roba_inertia.samples >= 2 &&
+        roba_inertia.travel >= CONFIG_PMW3610_SCROLL_TICK &&
+        abs(roba_inertia.velocity_q) >= ROBA_INERTIA_MIN_SPEED;
+    if (roba_inertia.armed) {
+        k_work_reschedule(&roba_inertia_work, K_MSEC(ROBA_INERTIA_IDLE_MS));
+    } else {
+        k_work_cancel_delayable(&roba_inertia_work);
+    }
+    return reverse;
+}
+
+static void roba_inertia_work_handler(struct k_work *work) {
+    const struct device *dev = roba_scroll_dev;
+    if (dev == NULL) { return; }
+    if (roba_seen_epoch != atomic_get(&roba_motion_epoch)) {
+        roba_reset_motion(dev);
+        return;
+    }
+    if (!atomic_get(&roba_scroll_enabled) || !roba_is_scroll_layer(dev) ||
+        !roba_inertia.armed) {
+        roba_clear_inertia();
+        return;
+    }
+    int64_t now = k_uptime_get();
+    int64_t idle = now - roba_inertia.last_motion_ms;
+    if (idle < ROBA_INERTIA_IDLE_MS) {
+        k_work_reschedule(&roba_inertia_work, K_MSEC(ROBA_INERTIA_IDLE_MS - idle));
+        return;
+    }
+    if (roba_inertia.coast_start_ms == 0) { roba_inertia.coast_start_ms = now; }
+    if (now - roba_inertia.coast_start_ms >= ROBA_INERTIA_MAX_MS ||
+        abs(roba_inertia.velocity_q) < ROBA_INERTIA_Q / 4) {
+        roba_clear_inertia();
+        return;
+    }
+    int32_t threshold_q = CONFIG_PMW3610_SCROLL_TICK * ROBA_INERTIA_Q;
+    roba_inertia.remainder_q += roba_inertia.velocity_q;
+    int32_t steps = roba_inertia.remainder_q / threshold_q;
+    roba_inertia.remainder_q %= threshold_q;
+    roba_inertia.velocity_q = roba_inertia.velocity_q * 94 / 100;
+    if (steps != 0 && atomic_get(&roba_scroll_enabled) && roba_is_scroll_layer(dev) &&
+        roba_seen_epoch == atomic_get(&roba_motion_epoch)) {
+        int direction = roba_inertia.horizontal ?
+            (steps > 0 ? PMW3610_SCROLL_X_NEGATIVE : PMW3610_SCROLL_X_POSITIVE) :
+            (steps > 0 ? PMW3610_SCROLL_Y_NEGATIVE : PMW3610_SCROLL_Y_POSITIVE);
+        input_report_rel(dev, roba_inertia.horizontal ? INPUT_REL_HWHEEL : INPUT_REL_WHEEL,
+                         abs(steps) * direction, true, K_NO_WAIT);
+    }
+    if (atomic_get(&roba_scroll_enabled)) {
+        k_work_reschedule(&roba_inertia_work, K_MSEC(ROBA_INERTIA_PERIOD_MS));
+    }
+}
+
 static int pmw3610_report_data(const struct device *dev) {
     struct pixart_data *data = dev->data;
     uint8_t buf[PMW3610_BURST_SIZE];
@@ -618,6 +771,10 @@ static int pmw3610_report_data(const struct device *dev) {
     int32_t dividor;
     enum pixart_input_mode input_mode = get_input_mode_for_current_layer(dev);
     bool input_mode_changed = data->curr_mode != input_mode;
+    if (input_mode_changed || roba_seen_epoch != atomic_get(&roba_motion_epoch)) {
+        roba_reset_motion(dev);
+    }
+    atomic_val_t report_epoch = atomic_get(&roba_motion_epoch);
     switch (input_mode) {
     case MOVE:
         set_cpi_if_needed(dev, CONFIG_PMW3610_CPI);
@@ -740,6 +897,12 @@ static int pmw3610_report_data(const struct device *dev) {
         pointer_remainder_y = scaled_y % CONFIG_PMW3610_CPI;
     }
 
+    // Discard a report read across a scroll-mode transition.
+    if (report_epoch != atomic_get(&roba_motion_epoch)) {
+        roba_reset_motion(dev);
+        return 0;
+    }
+
     if (x != 0 || y != 0) {
         if (input_mode == MOVE || input_mode == SNIPE) {
 #if AUTOMOUSE_LAYER > 0
@@ -754,6 +917,10 @@ static int pmw3610_report_data(const struct device *dev) {
             input_report_rel(dev, INPUT_REL_X, x, false, K_FOREVER);
             input_report_rel(dev, INPUT_REL_Y, y, true, K_FOREVER);
         } else if (input_mode == SCROLL) {
+            if (roba_observe_scroll(x, y, k_uptime_get())) {
+                data->scroll_delta_x = 0;
+                data->scroll_delta_y = 0;
+            }
             data->scroll_delta_x += x;
             data->scroll_delta_y += y;
             if (abs(data->scroll_delta_y) > CONFIG_PMW3610_SCROLL_TICK) {
@@ -872,6 +1039,8 @@ static int pmw3610_init(const struct device *dev) {
 
     // init device pointer
     data->dev = dev;
+    roba_scroll_dev = dev;
+    atomic_set(&roba_scroll_enabled, roba_is_scroll_layer(dev));
 
     // init smart algorithm flag;
     data->sw_smart_flag = false;
