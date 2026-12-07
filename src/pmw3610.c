@@ -25,7 +25,7 @@
 #include <zmk/events/position_state_changed.h>
 #include <zmk/events/layer_state_changed.h>
 #include <zmk/events/keycode_state_changed.h>
-#include <zmk/events/mouse_button_state_changed.h>
+#include <zephyr/dt-bindings/input/input-event-codes.h>
 #include "pmw3610.h"
 
 #include <zephyr/logging/log.h>
@@ -598,20 +598,18 @@ static void activate_automouse_layer(void) {
     }
 }
 
-static int roba_mouse_button_listener(const zmk_event_t *eh) {
-    const struct zmk_mouse_button_state_changed *ev = as_zmk_mouse_button_state_changed(eh);
-    if (ev == NULL) { return ZMK_EV_EVENT_BUBBLE; }
-    if (ev->state) {
-        atomic_or(&roba_mouse_buttons, ev->buttons);
+static void roba_handle_mouse_button(uint32_t buttons, bool state) {
+    if (state) {
+        atomic_or(&roba_mouse_buttons, buttons);
         atomic_set(&roba_left_click_until, 0);
     }
-    else { atomic_and(&roba_mouse_buttons, ~ev->buttons); }
+    else { atomic_and(&roba_mouse_buttons, ~buttons); }
     if (zmk_keymap_layer_active(3) || !zmk_keymap_layer_active(AUTOMOUSE_LAYER)) {
-        return ZMK_EV_EVENT_BUBBLE;
+        return;
     }
     k_timer_stop(&automouse_layer_timer);
     if (!atomic_get(&roba_mouse_buttons)) {
-        if (ev->buttons & 1) {
+        if (buttons & 1) {
             // Only a released left button gets a second-click window.
             atomic_set(&roba_left_click_until, k_uptime_get_32() + ROBA_DOUBLE_CLICK_MS);
             k_timer_start(&automouse_layer_timer, K_MSEC(ROBA_DOUBLE_CLICK_MS), K_NO_WAIT);
@@ -619,10 +617,15 @@ static int roba_mouse_button_listener(const zmk_event_t *eh) {
             roba_leave_mouse();
         }
     }
-    return ZMK_EV_EVENT_BUBBLE;
+    return;
 }
-ZMK_LISTENER(roba_mouse_button, roba_mouse_button_listener);
-ZMK_SUBSCRIPTION(roba_mouse_button, zmk_mouse_button_state_changed);
+// ZMK v0.3 sends mouse buttons through Zephyr input, not the legacy ZMK event.
+static void roba_mouse_input_callback(struct input_event *ev) {
+    if (ev->type == INPUT_EV_KEY && ev->code >= INPUT_BTN_0 && ev->code <= INPUT_BTN_4) {
+        roba_handle_mouse_button(1U << (ev->code - INPUT_BTN_0), ev->value != 0);
+    }
+}
+INPUT_CALLBACK_DEFINE(NULL, roba_mouse_input_callback);
 
 static int roba_typing_listener(const zmk_event_t *eh) {
     const struct zmk_keycode_state_changed *ev = as_zmk_keycode_state_changed(eh);
