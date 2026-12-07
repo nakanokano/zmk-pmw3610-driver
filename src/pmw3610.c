@@ -24,6 +24,8 @@
 #include <zmk/event_manager.h>
 #include <zmk/events/position_state_changed.h>
 #include <zmk/events/layer_state_changed.h>
+#include <zmk/events/keycode_state_changed.h>
+#include <zmk/events/mouse_button_state_changed.h>
 #include "pmw3610.h"
 
 #include <zephyr/logging/log.h>
@@ -555,23 +557,87 @@ static void pmw3610_async_init(struct k_work *work) {
 
 #define AUTOMOUSE_LAYER (DT_PROP(DT_DRV_INST(0), automouse_layer))
 #if AUTOMOUSE_LAYER > 0
-struct k_timer automouse_layer_timer;
-static bool automouse_triggered = false;
+#define ROBA_TYPING_GUARD_MS 300
+#define ROBA_DOUBLE_CLICK_MS 250
+static atomic_t roba_mouse_buttons;
+static atomic_t roba_mouse_block_until;
+static atomic_t roba_left_click_until;
+static bool automouse_triggered;
 
-static void activate_automouse_layer() {
-    // Keep the game layer intact, including while another layer is held.
-    if (zmk_keymap_layer_active(3)) { return; }
-    automouse_triggered = true;
-    zmk_keymap_layer_activate(AUTOMOUSE_LAYER);
-    k_timer_start(&automouse_layer_timer, K_MSEC(CONFIG_PMW3610_AUTOMOUSE_TIMEOUT_MS), K_NO_WAIT);
+static bool roba_mouse_blocked(void) {
+    return (int32_t)((uint32_t)atomic_get(&roba_mouse_block_until) -
+                     k_uptime_get_32()) > 0;
 }
 
 static void deactivate_automouse_layer(struct k_timer *timer) {
+    // A held mouse button must remain usable for dragging.
+    if (atomic_get(&roba_mouse_buttons)) { return; }
+    atomic_set(&roba_mouse_block_until, k_uptime_get_32() + ROBA_TYPING_GUARD_MS);
+    atomic_set(&roba_left_click_until, 0);
+    automouse_triggered = false;
+    zmk_keymap_layer_deactivate(AUTOMOUSE_LAYER);
+}
+K_TIMER_DEFINE(automouse_layer_timer, deactivate_automouse_layer, NULL);
+
+static void roba_leave_mouse(void) {
+    atomic_set(&roba_mouse_block_until, k_uptime_get_32() + ROBA_TYPING_GUARD_MS);
+    k_timer_stop(&automouse_layer_timer);
+    atomic_set(&roba_left_click_until, 0);
     automouse_triggered = false;
     zmk_keymap_layer_deactivate(AUTOMOUSE_LAYER);
 }
 
-K_TIMER_DEFINE(automouse_layer_timer, deactivate_automouse_layer, NULL);
+static void activate_automouse_layer(void) {
+    if (zmk_keymap_layer_active(3) || roba_mouse_blocked()) { return; }
+    automouse_triggered = true;
+    zmk_keymap_layer_activate(AUTOMOUSE_LAYER);
+    if (!atomic_get(&roba_mouse_buttons)) {
+        int32_t remaining = (int32_t)((uint32_t)atomic_get(&roba_left_click_until) - k_uptime_get_32());
+        k_timer_start(&automouse_layer_timer,
+                      K_MSEC(remaining > 0 ? remaining : CONFIG_PMW3610_AUTOMOUSE_TIMEOUT_MS), K_NO_WAIT);
+    }
+}
+
+static int roba_mouse_button_listener(const zmk_event_t *eh) {
+    const struct zmk_mouse_button_state_changed *ev = as_zmk_mouse_button_state_changed(eh);
+    if (ev == NULL) { return ZMK_EV_EVENT_BUBBLE; }
+    if (ev->state) {
+        atomic_or(&roba_mouse_buttons, ev->buttons);
+        atomic_set(&roba_left_click_until, 0);
+    }
+    else { atomic_and(&roba_mouse_buttons, ~ev->buttons); }
+    if (zmk_keymap_layer_active(3) || !zmk_keymap_layer_active(AUTOMOUSE_LAYER)) {
+        return ZMK_EV_EVENT_BUBBLE;
+    }
+    k_timer_stop(&automouse_layer_timer);
+    if (!atomic_get(&roba_mouse_buttons)) {
+        if (ev->buttons & 1) {
+            // Only a released left button gets a second-click window.
+            atomic_set(&roba_left_click_until, k_uptime_get_32() + ROBA_DOUBLE_CLICK_MS);
+            k_timer_start(&automouse_layer_timer, K_MSEC(ROBA_DOUBLE_CLICK_MS), K_NO_WAIT);
+        } else {
+            roba_leave_mouse();
+        }
+    }
+    return ZMK_EV_EVENT_BUBBLE;
+}
+ZMK_LISTENER(roba_mouse_button, roba_mouse_button_listener);
+ZMK_SUBSCRIPTION(roba_mouse_button, zmk_mouse_button_state_changed);
+
+static int roba_typing_listener(const zmk_event_t *eh) {
+    const struct zmk_keycode_state_changed *ev = as_zmk_keycode_state_changed(eh);
+    // Exit macros remove L4 before raising the first key. Renew the guard on
+    // each press/release while typing, without disrupting L4 shortcuts.
+    if (ev != NULL && !zmk_keymap_layer_active(AUTOMOUSE_LAYER) &&
+        !zmk_keymap_layer_active(3)) {
+        atomic_set(&roba_mouse_block_until, k_uptime_get_32() + ROBA_TYPING_GUARD_MS);
+        k_timer_stop(&automouse_layer_timer);
+        automouse_triggered = false;
+    }
+    return ZMK_EV_EVENT_BUBBLE;
+}
+ZMK_LISTENER(roba_typing, roba_typing_listener);
+ZMK_SUBSCRIPTION(roba_typing, zmk_keycode_state_changed);
 #endif
 
 int ball_action_idx = -1;
@@ -675,6 +741,9 @@ static int roba_scroll_layer_listener(const zmk_event_t *eh) {
             atomic_inc(&roba_motion_epoch);
             // A release stops the scheduled tail even if the ball produces no more IRQs.
             k_work_cancel_delayable(&roba_inertia_work);
+#if AUTOMOUSE_LAYER > 0
+            if (!enabled) { roba_leave_mouse(); }
+#endif
         }
     }
     return ZMK_EV_EVENT_BUBBLE;
