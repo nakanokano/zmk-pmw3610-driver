@@ -1,0 +1,3 @@
+description: Adjust automatic mouse-layer idle timeout in 50ms steps
+compatible: "roba,behavior-mouse-timeout"
+include: one_param.yaml
