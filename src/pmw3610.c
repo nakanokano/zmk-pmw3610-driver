@@ -557,8 +557,26 @@ static void pmw3610_async_init(struct k_work *work) {
 
 #define AUTOMOUSE_LAYER (DT_PROP(DT_DRV_INST(0), automouse_layer))
 #if AUTOMOUSE_LAYER > 0
+#include <errno.h>
 #define ROBA_TYPING_GUARD_MS 300
 #define ROBA_DOUBLE_CLICK_MS 250
+// Runtime setting; reboot restores the 500ms default.
+static atomic_t roba_mouse_timeout_ms = 500;
+
+// 0: -50ms, 1: +50ms, 2: reset. No flash writes on each adjustment.
+static int roba_adjust_mouse_timeout(uint32_t action) {
+    int32_t current = atomic_get(&roba_mouse_timeout_ms);
+    int32_t next;
+    switch (action) {
+    case 0: next = current > 50 ? current - 50 : 50; break;
+    case 1: next = current < 5000 ? current + 50 : 5000; break;
+    case 2: next = 500; break;
+    default: return -EINVAL;
+    }
+    atomic_set(&roba_mouse_timeout_ms, next);
+    return 0;
+}
+
 static atomic_t roba_mouse_buttons;
 static atomic_t roba_mouse_block_until;
 static atomic_t roba_left_click_until;
@@ -594,7 +612,7 @@ static void activate_automouse_layer(void) {
     if (!atomic_get(&roba_mouse_buttons)) {
         int32_t remaining = (int32_t)((uint32_t)atomic_get(&roba_left_click_until) - k_uptime_get_32());
         k_timer_start(&automouse_layer_timer,
-                      K_MSEC(remaining > 0 ? remaining : CONFIG_PMW3610_AUTOMOUSE_TIMEOUT_MS), K_NO_WAIT);
+                      K_MSEC(remaining > 0 ? remaining : atomic_get(&roba_mouse_timeout_ms)), K_NO_WAIT);
     }
 }
 
@@ -1235,4 +1253,26 @@ static const struct behavior_driver_api pointer_cpi_api = {
 };
 BEHAVIOR_DT_INST_DEFINE(0, NULL, NULL, NULL, NULL, POST_KERNEL,
                         CONFIG_KERNEL_INIT_PRIORITY_DEFAULT, &pointer_cpi_api);
+#endif
+// Automatic mouse-layer idle timeout control, handled by the central half.
+#undef DT_DRV_COMPAT
+#define DT_DRV_COMPAT roba_behavior_mouse_timeout
+#if DT_HAS_COMPAT_STATUS_OKAY(DT_DRV_COMPAT) && AUTOMOUSE_LAYER > 0
+static int mouse_timeout_pressed(struct zmk_behavior_binding *binding,
+                                 struct zmk_behavior_binding_event event) {
+    int err = roba_adjust_mouse_timeout(binding->param1);
+    if (err) { return err; }
+    LOG_INF("Mouse idle timeout: %d ms", (int)atomic_get(&roba_mouse_timeout_ms));
+    return ZMK_BEHAVIOR_OPAQUE;
+}
+static int mouse_timeout_released(struct zmk_behavior_binding *binding,
+                                  struct zmk_behavior_binding_event event) {
+    return ZMK_BEHAVIOR_OPAQUE;
+}
+static const struct behavior_driver_api mouse_timeout_api = {
+    .binding_pressed = mouse_timeout_pressed,
+    .binding_released = mouse_timeout_released,
+};
+BEHAVIOR_DT_INST_DEFINE(0, NULL, NULL, NULL, NULL, POST_KERNEL,
+                       CONFIG_KERNEL_INIT_PRIORITY_DEFAULT, &mouse_timeout_api);
 #endif
