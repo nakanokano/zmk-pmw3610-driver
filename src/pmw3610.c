@@ -1257,7 +1257,7 @@ BEHAVIOR_DT_INST_DEFINE(0, NULL, NULL, NULL, NULL, POST_KERNEL,
 // Automatic mouse-layer idle timeout control, handled by the central half.
 #undef DT_DRV_COMPAT
 #define DT_DRV_COMPAT roba_behavior_mouse_timeout
-#if DT_HAS_COMPAT_STATUS_OKAY(DT_DRV_COMPAT) && AUTOMOUSE_LAYER > 0
+#if DT_HAS_COMPAT_STATUS_OKAY(DT_DRV_COMPAT)
 static int mouse_timeout_pressed(struct zmk_behavior_binding *binding,
                                  struct zmk_behavior_binding_event event) {
     int err = roba_adjust_mouse_timeout(binding->param1);
